@@ -24,6 +24,12 @@ parser.add_argument("--case_name", type=str)
 parser.add_argument("--TEXT_PROMPT", type=str)
 parser.add_argument("--camera_idx", type=int)
 parser.add_argument("--output_path", type=str, default="NONE")
+parser.add_argument("--ann_frame_idx", type=int, default=0,
+                    help="Frame on which to run GroundingDINO; SAM2 propagates both forward and backward from here.")
+parser.add_argument("--box_threshold", type=float, default=0.35)
+parser.add_argument("--text_threshold", type=float, default=0.25)
+parser.add_argument("--nms_iou", type=float, default=0.5,
+                    help="Per-label IoU threshold: drop overlapping boxes with same label, keep highest confidence.")
 args = parser.parse_args()
 
 base_path = args.base_path
@@ -42,8 +48,8 @@ def existDir(dir_path):
 
 GROUNDING_DINO_CONFIG = "./data_process/groundedSAM_checkpoints/GroundingDINO_SwinT_OGC.py"
 GROUNDING_DINO_CHECKPOINT = "./data_process/groundedSAM_checkpoints/groundingdino_swint_ogc.pth"
-BOX_THRESHOLD = 0.35
-TEXT_THRESHOLD = 0.25
+BOX_THRESHOLD = args.box_threshold
+TEXT_THRESHOLD = args.text_threshold
 PROMPT_TYPE_FOR_VIDEO = "box"  # choose from ["point", "box", "mask"]
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -76,17 +82,16 @@ image_predictor = SAM2ImagePredictor(sam2_image_model)
 
 video_info = sv.VideoInfo.from_video_path(VIDEO_PATH)  # get video info
 print(video_info)
-frame_generator = sv.get_video_frames_generator(VIDEO_PATH, stride=1, start=0, end=None)
+frame_generator = sv.get_video_frames_generator(VIDEO_PATH)
 
 # saving video to frames
 source_frames = Path(SOURCE_VIDEO_FRAME_DIR)
 source_frames.mkdir(parents=True, exist_ok=True)
 
-with sv.ImageSink(
-    target_dir_path=source_frames, overwrite=True, image_name_pattern="{:05d}.jpg"
-) as sink:
-    for frame in tqdm(frame_generator, desc="Saving Video Frames"):
-        sink.save_image(frame)
+for f in source_frames.glob("*.jpg"):
+    f.unlink()
+for idx, frame in enumerate(tqdm(frame_generator, desc="Saving Video Frames")):
+    cv2.imwrite(str(source_frames / f"{idx:05d}.jpg"), frame)
 
 # scan all the JPEG frame names in this directory
 frame_names = [
@@ -99,7 +104,7 @@ frame_names.sort(key=lambda p: int(os.path.splitext(p)[0]))
 # init video predictor state
 inference_state = video_predictor.init_state(video_path=SOURCE_VIDEO_FRAME_DIR)
 
-ann_frame_idx = 0  # the frame index we interact with
+ann_frame_idx = args.ann_frame_idx  # frame to run GroundingDINO on; propagation runs both directions from here
 """
 Step 2: Prompt Grounding DINO 1.5 with Cloud API for box coordinates
 """
@@ -122,6 +127,35 @@ boxes = boxes * torch.Tensor([w, h, w, h])
 input_boxes = box_convert(boxes=boxes, in_fmt="cxcywh", out_fmt="xyxy").numpy()
 confidences = confidences.numpy().tolist()
 class_names = labels
+
+# Per-label NMS: drop overlapping boxes that share a label, keep the most confident one.
+def _iou_xyxy(a, b):
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    union = area_a + area_b - inter
+    return inter / union if union > 0 else 0.0
+
+order = sorted(range(len(class_names)), key=lambda i: -confidences[i])
+keep = []
+for i in order:
+    drop = False
+    for j in keep:
+        if class_names[i] == class_names[j] and _iou_xyxy(input_boxes[i], input_boxes[j]) > args.nms_iou:
+            drop = True
+            break
+    if not drop:
+        keep.append(i)
+keep.sort()
+input_boxes = input_boxes[keep]
+class_names = [class_names[i] for i in keep]
+confidences = [confidences[i] for i in keep]
+print(f"After per-label NMS (iou>{args.nms_iou}): {len(input_boxes)} boxes")
+for lbl, cf in zip(class_names, confidences):
+    print(f"  {lbl:24s}  conf={cf:.3f}")
 
 print(input_boxes)
 
@@ -179,15 +213,29 @@ else:
 Step 4: Propagate the video predictor to get the segmentation results for each frame
 """
 video_segments = {}  # video_segments contains the per-frame segmentation results
+
+# Forward from ann_frame_idx → end
 for (
     out_frame_idx,
     out_obj_ids,
     out_mask_logits,
-) in video_predictor.propagate_in_video(inference_state):
+) in video_predictor.propagate_in_video(inference_state, start_frame_idx=ann_frame_idx):
     video_segments[out_frame_idx] = {
         out_obj_id: (out_mask_logits[i] > 0.0).cpu().numpy()
         for i, out_obj_id in enumerate(out_obj_ids)
     }
+
+# Backward from ann_frame_idx → 0 (only needed when annotation is not on frame 0)
+if ann_frame_idx > 0:
+    for (
+        out_frame_idx,
+        out_obj_ids,
+        out_mask_logits,
+    ) in video_predictor.propagate_in_video(inference_state, start_frame_idx=ann_frame_idx, reverse=True):
+        video_segments[out_frame_idx] = {
+            out_obj_id: (out_mask_logits[i] > 0.0).cpu().numpy()
+            for i, out_obj_id in enumerate(out_obj_ids)
+        }
 
 """
 Step 5: Visualize the segment results across the video and save them

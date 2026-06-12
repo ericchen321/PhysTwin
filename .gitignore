@@ -214,3 +214,16 @@ cython_debug/
 .codex/
 AGENTS.md
 CLAUDE.md
+.claude/
+
+# Local data archives — do not push, often multi-GB
+*.zip
+
+# Open3D viewport / camera snapshots dropped at the repo root
+DepthCamera_*.json
+ScreenCamera_*.json
+RenderOption_*.json
+
+# Third-party repos cloned in-tree (use their own remotes)
+Grounded-SAM-2/
+pytorch3d/

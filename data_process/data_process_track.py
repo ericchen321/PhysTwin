@@ -10,6 +10,14 @@ import pickle
 import matplotlib.pyplot as plt
 from argparse import ArgumentParser
 
+# When PHYSTWIN_NO_VIS=1, replace the o3d Visualizer with a no-op for headless runs.
+if os.environ.get("PHYSTWIN_NO_VIS", "0") == "1":
+    class _NoOpVis:
+        def __init__(self, *a, **kw): pass
+        def __getattr__(self, _): return lambda *a, **kw: None
+        def get_view_control(self): return self
+    o3d.visualization.Visualizer = _NoOpVis
+
 parser = ArgumentParser()
 parser.add_argument(
     "--base_path",
@@ -17,6 +25,10 @@ parser.add_argument(
     required=True,
 )
 parser.add_argument("--case_name", type=str, required=True)
+parser.add_argument("--query_frame_idx", type=int, default=0,
+                    help="Frame at which CoTracker query pixels were sampled. Used to classify each "
+                         "track as object/controller based on that frame's processed mask. Match the "
+                         "value passed to dense_track.py.")
 args = parser.parse_args()
 
 base_path = args.base_path
@@ -35,11 +47,11 @@ def getSphereMesh(center, radius=0.1, color=[0, 0, 0]):
 
 
 # Based on the valid mask, filter out the bad tracking data
-def filter_track(track_path, pcd_path, mask_path, frame_num, num_cam):
+def filter_track(track_path, pcd_path, mask_path, frame_num, num_cam, query_frame_idx=0):
     with open(f"{mask_path}/processed_masks.pkl", "rb") as f:
         processed_masks = pickle.load(f)
 
-    # Filter out the points not valid in the first frame
+    # Filter out the points not valid in the query frame
     object_points = []
     object_colors = []
     object_visibilities = []
@@ -55,19 +67,19 @@ def filter_track(track_path, pcd_path, mask_path, frame_num, num_cam):
         assert tracks.shape[0] == frame_num
         num_points = np.shape(tracks)[1]
 
-        # Locate the track points in the object mask of the first frame
-        object_mask = processed_masks[0][i]["object"]
+        # Locate the track points in the object/controller masks at the query frame
+        # (where the CoTracker query pixels were originally sampled).
+        object_mask = processed_masks[query_frame_idx][i]["object"]
+        controller_mask = processed_masks[query_frame_idx][i]["controller"]
         track_object_idx = np.zeros((num_points), dtype=int)
-        for j in range(num_points):
-            if visibility[0, j] == 1:
-                track_object_idx[j] = object_mask[tracks[0, j, 0], tracks[0, j, 1]]
-        # Locate the controller points in the controller mask of the first frame
-        controller_mask = processed_masks[0][i]["controller"]
         track_controller_idx = np.zeros((num_points), dtype=int)
         for j in range(num_points):
-            if visibility[0, j] == 1:
+            if visibility[query_frame_idx, j] == 1:
+                track_object_idx[j] = object_mask[
+                    tracks[query_frame_idx, j, 0], tracks[query_frame_idx, j, 1]
+                ]
                 track_controller_idx[j] = controller_mask[
-                    tracks[0, j, 0], tracks[0, j, 1]
+                    tracks[query_frame_idx, j, 0], tracks[query_frame_idx, j, 1]
                 ]
 
         # Filter out bad tracking in other frames
@@ -135,7 +147,11 @@ def filter_track(track_path, pcd_path, mask_path, frame_num, num_cam):
     return track_data
 
 
-def filter_motion(track_data, neighbor_dist=0.01):
+def filter_motion(track_data, neighbor_dist=0.01, query_frame_idx=0):
+    # Allow loosening the per-frame neighbour-consistency filter for sparser tracks
+    # (e.g. high-res single-camera setups where the controller has few samples).
+    neighbor_dist = float(os.environ.get("PHYSTWIN_MOTION_NEIGHBOR_DIST", neighbor_dist))
+    min_neighbors = int(os.environ.get("PHYSTWIN_MOTION_MIN_NEIGHBORS", "5"))
     # Calculate the motion of each point
     object_points = track_data["object_points"]
     object_colors = track_data["object_colors"]
@@ -174,7 +190,7 @@ def filter_motion(track_data, neighbor_dist=0.01):
                 object_points[i, j], neighbor_dist
             )
             neighbors = [index for index in idx if object_motions_valid[i, index] == 1]
-            if len(neighbors) < 5:
+            if len(neighbors) < min_neighbors:
                 object_motions_valid[i, j] = 0
                 # modified_points.append(object_points[i, j])
                 # new_points.append(object_points[i + 1, j])
@@ -252,13 +268,17 @@ def filter_motion(track_data, neighbor_dist=0.01):
         controller_visibilities[:-1], controller_visibilities[1:]
     )
     num_points = controller_points.shape[1]
-    # Filter all points that disappear in the sequence
-    mask = np.prod(controller_visibilities, axis=0)
+    # Filter all points that disappear in the active window. When dense_track sampled queries
+    # at a non-zero frame, the controller (hand) was not yet in scene before that frame, so
+    # propagated tracks before it can be off-screen — we only require visibility from then on.
+    # Brief drop-outs (motion blur, partial occlusion) are tolerated via a fractional threshold.
+    visibility_floor = float(os.environ.get("PHYSTWIN_CTRL_VIS_FRAC", "0.8"))
+    mask = (controller_visibilities[query_frame_idx:].mean(axis=0) >= visibility_floor).astype(np.int64)
 
-    y_min, y_max = np.min(controller_points[0, :, 1]), np.max(
-        controller_points[0, :, 1]
+    y_min, y_max = np.min(controller_points[query_frame_idx, :, 1]), np.max(
+        controller_points[query_frame_idx, :, 1]
     )
-    y_normalized = (controller_points[0, :, 1] - y_min) / (y_max - y_min)
+    y_normalized = (controller_points[query_frame_idx, :, 1] - y_min) / (y_max - y_min)
     rainbow_colors = plt.cm.rainbow(y_normalized)[:, :3]
 
     vis = o3d.visualization.Visualizer()
@@ -284,7 +304,7 @@ def filter_motion(track_data, neighbor_dist=0.01):
             neighbors = [
                 index for index in idx if controller_motions_valid[i, index] == 1
             ]
-            if len(neighbors) < 5:
+            if len(neighbors) < min_neighbors:
                 controller_motions_valid[i, j] = 0
                 mask[j] = 0
 
@@ -322,7 +342,7 @@ def filter_motion(track_data, neighbor_dist=0.01):
     return track_data
 
 
-def get_final_track_data(track_data, controller_threhsold=0.01):
+def get_final_track_data(track_data, controller_threhsold=0.01, query_frame_idx=0):
     object_points = track_data["object_points"]
     object_colors = track_data["object_colors"]
     object_visibilities = track_data["object_visibilities"]
@@ -331,14 +351,17 @@ def get_final_track_data(track_data, controller_threhsold=0.01):
     mask = track_data["controller_mask"]
 
     new_controller_points = controller_points[:, np.where(mask)[0], :]
-    assert len(new_controller_points[0]) >= 30
+    assert len(new_controller_points[query_frame_idx]) >= 30, (
+        f"Only {len(new_controller_points[query_frame_idx])} valid controller tracks at frame "
+        f"{query_frame_idx}; need >= 30. Try lowering --num_queries / re-tuning segmentation."
+    )
     # Do farthest point sampling on the valid controller points to select the final controller points
-    valid_indices = np.arange(len(new_controller_points[0]))
+    valid_indices = np.arange(len(new_controller_points[query_frame_idx]))
     points_map = {}
     sample_points = []
     for i in valid_indices:
-        points_map[tuple(new_controller_points[0, i])] = i
-        sample_points.append(new_controller_points[0, i])
+        points_map[tuple(new_controller_points[query_frame_idx, i])] = i
+        sample_points.append(new_controller_points[query_frame_idx, i])
     sample_points = np.array(sample_points)
     sample_pcd = o3d.geometry.PointCloud()
     sample_pcd.points = o3d.utility.Vector3dVector(sample_points)
@@ -444,9 +467,12 @@ if __name__ == "__main__":
     frame_num = len(glob.glob(f"{pcd_path}/*.npz"))
 
     # Filter the track data using the semantic mask of object and controller
-    track_data = filter_track(track_path, pcd_path, mask_path, frame_num, num_cam)
+    track_data = filter_track(
+        track_path, pcd_path, mask_path, frame_num, num_cam,
+        query_frame_idx=args.query_frame_idx,
+    )
     # Filter motion
-    track_data = filter_motion(track_data)
+    track_data = filter_motion(track_data, query_frame_idx=args.query_frame_idx)
     # # Save the filtered track data
     # with open(f"test2.pkl", "wb") as f:
     #     pickle.dump(track_data, f)
@@ -454,7 +480,7 @@ if __name__ == "__main__":
     # with open(f"test2.pkl", "rb") as f:
     #     track_data = pickle.load(f)
 
-    track_data = get_final_track_data(track_data)
+    track_data = get_final_track_data(track_data, query_frame_idx=args.query_frame_idx)
 
     with open(f"{base_path}/{case_name}/track_process_data.pkl", "wb") as f:
         pickle.dump(track_data, f)

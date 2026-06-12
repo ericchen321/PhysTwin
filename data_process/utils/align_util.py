@@ -2,16 +2,22 @@ import numpy as np
 import torch
 import trimesh
 import matplotlib.pyplot as plt
-from pytorch3d.renderer import (
-    look_at_view_transform,
-    PerspectiveCameras,
-    RasterizationSettings,
-    AmbientLights,
-    BlendParams,
-    MeshRenderer,
-    MeshRasterizer,
-    SoftPhongShader,
-)
+try:
+    from pytorch3d.renderer import (
+        look_at_view_transform,
+        PerspectiveCameras,
+        RasterizationSettings,
+        AmbientLights,
+        BlendParams,
+        MeshRenderer,
+        MeshRasterizer,
+        SoftPhongShader,
+    )
+except ImportError:
+    # pytorch3d is only needed by the renderer helpers (render_image, render_multi_images,
+    # sample_camera_poses). Modules that only import e.g. as_mesh can run without it.
+    look_at_view_transform = PerspectiveCameras = RasterizationSettings = None
+    AmbientLights = BlendParams = MeshRenderer = MeshRasterizer = SoftPhongShader = None
 from scipy.spatial import cKDTree
 
 

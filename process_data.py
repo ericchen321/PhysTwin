@@ -15,10 +15,16 @@ parser.add_argument("--case_name", type=str, required=True)
 # The category of the object used for segmentation
 parser.add_argument("--category", type=str, required=True)
 parser.add_argument("--shape_prior", action="store_true", default=False)
+parser.add_argument("--skip_seg", action="store_true", default=False,
+                    help="Skip GroundedSAM2 segmentation (reuse existing mask/ output).")
+parser.add_argument("--ann_frame_idx", type=int, default=0,
+                    help="Frame on which to run GroundingDINO; SAM2 propagates both directions.")
+parser.add_argument("--box_threshold", type=float, default=0.35)
+parser.add_argument("--text_threshold", type=float, default=0.25)
 args = parser.parse_args()
 
 # Set the debug flags
-PROCESS_SEG = True
+PROCESS_SEG = not args.skip_seg
 PROCESS_SHAPE_PRIOR = True
 PROCESS_TRACK = True
 PROCESS_3D = True
@@ -82,7 +88,12 @@ if PROCESS_SEG:
     # Get the masks of the controller and the object using GroundedSAM2
     with Timer("Video Segmentation"):
         os.system(
-            f"python ./data_process/segment.py --base_path {base_path} --case_name {case_name} --TEXT_PROMPT {TEXT_PROMPT}"
+            f'python ./data_process/segment.py '
+            f'--base_path {base_path} --case_name {case_name} '
+            f'--TEXT_PROMPT "{TEXT_PROMPT}" '
+            f'--ann_frame_idx {args.ann_frame_idx} '
+            f'--box_threshold {args.box_threshold} '
+            f'--text_threshold {args.text_threshold}'
         )
 
 

@@ -78,18 +78,28 @@ def process_pcd_mask(frame_idx, pcd_path, mask_path, mask_info, num_cam):
         pcd.colors = o3d.utility.Vector3dVector(controller_colors)
         controller_pcd += pcd
 
-    # Apply the outlier removal
-    cl, ind = object_pcd.remove_radius_outlier(nb_points=40, radius=0.01)
-    filtered_object_points = np.asarray(
-        object_pcd.select_by_index(ind, invert=True).points
-    )
-    object_pcd = object_pcd.select_by_index(ind)
-
-    cl, ind = controller_pcd.remove_radius_outlier(nb_points=40, radius=0.01)
-    filtered_controller_points = np.asarray(
-        controller_pcd.select_by_index(ind, invert=True).points
-    )
-    controller_pcd = controller_pcd.select_by_index(ind)
+    # Apply the outlier removal. Defaults (nb_points=40, radius=0.01) were tuned for
+    # 3-camera low-res setups; for high-density single-camera HD2K we relax them
+    # so the silhouette/limb pixels (whose neighbours straddle a depth jump to the
+    # floor) are not all classified as outliers.
+    nb_points = int(os.environ.get("PHYSTWIN_OUTLIER_NB_POINTS", "10"))
+    radius = float(os.environ.get("PHYSTWIN_OUTLIER_RADIUS", "0.01"))
+    if len(object_pcd.points) >= nb_points:
+        cl, ind = object_pcd.remove_radius_outlier(nb_points=nb_points, radius=radius)
+        filtered_object_points = np.asarray(
+            object_pcd.select_by_index(ind, invert=True).points
+        )
+        object_pcd = object_pcd.select_by_index(ind)
+    else:
+        filtered_object_points = np.empty((0, 3))
+    if len(controller_pcd.points) >= nb_points:
+        cl, ind = controller_pcd.remove_radius_outlier(nb_points=nb_points, radius=radius)
+        filtered_controller_points = np.asarray(
+            controller_pcd.select_by_index(ind, invert=True).points
+        )
+        controller_pcd = controller_pcd.select_by_index(ind)
+    else:
+        filtered_controller_points = np.empty((0, 3))
 
     # controller_pcd.paint_uniform_color([1, 0, 0])
     # o3d.visualization.draw_geometries([object_pcd, controller_pcd])
@@ -177,8 +187,10 @@ if __name__ == "__main__":
                 else:
                     mask_info[i]["controller"] = [int(key)]
 
-    vis = o3d.visualization.Visualizer()
-    vis.create_window()
+    show_vis = os.environ.get("PHYSTWIN_NO_VIS", "0") != "1"
+    if show_vis:
+        vis = o3d.visualization.Visualizer()
+        vis.create_window()
 
     object_pcd = None
     controller_pcd = None
@@ -186,12 +198,13 @@ if __name__ == "__main__":
         temp_object_pcd, temp_controller_pcd = process_pcd_mask(
             i, pcd_path, mask_path, mask_info, num_cam
         )
+        if not show_vis:
+            continue
         if i == 0:
             object_pcd = temp_object_pcd
             controller_pcd = temp_controller_pcd
             vis.add_geometry(object_pcd)
             vis.add_geometry(controller_pcd)
-            # Adjust the viewpoint
             view_control = vis.get_view_control()
             view_control.set_front([1, 0, -2])
             view_control.set_up([0, 0, -1])

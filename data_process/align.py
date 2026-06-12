@@ -431,7 +431,8 @@ if __name__ == "__main__":
     data = np.load(pcd_path)
     with open(mask_path, "rb") as f:
         processed_masks = pickle.load(f)
-    for i in range(3):
+    num_cam = data["points"].shape[0]
+    for i in range(num_cam):
         points = data["points"][i]
         colors = data["colors"][i]
         mask = processed_masks[0][i]["object"]
